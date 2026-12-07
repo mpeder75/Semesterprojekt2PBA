@@ -7,9 +7,7 @@ namespace OrderService.api.Producers;
 
 public class CheckoutRequestProducer : ICheckoutRequestProducer
 {
-    // camelCase, som planen kræver (messageId, checkoutId, ...)
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
-
     private readonly IConnection _connection;
 
     public CheckoutRequestProducer(IConnection connection)
@@ -17,10 +15,7 @@ public class CheckoutRequestProducer : ICheckoutRequestProducer
         _connection = connection;
     }
 
-    public async Task SendAsync(
-        string queue,
-        string messageType,
-        Guid checkoutId,
+    public async Task SendAsync( string queue, string messageType, Guid checkoutId,
         Guid correlationId,
         object payload,
         CancellationToken cancellationToken = default)
@@ -29,7 +24,7 @@ public class CheckoutRequestProducer : ICheckoutRequestProducer
         ArgumentException.ThrowIfNullOrWhiteSpace(messageType);
         ArgumentNullException.ThrowIfNull(payload);
 
-        // 1. Byg kuverten
+        // 1. Pak beskeden i en fælles kuvert (id'er, type og payload) Envelope Wrapper pattern
         var envelope = new CheckoutMessageEnvelope
         {
             MessageId = Guid.NewGuid(),
@@ -43,15 +38,14 @@ public class CheckoutRequestProducer : ICheckoutRequestProducer
 
         var body = JsonSerializer.SerializeToUtf8Bytes(envelope, JsonOptions);
 
-        // 2. Åbn en kanal med publisher confirms: BasicPublishAsync venter på RabbitMQs bekræftelse
+        // 2. Åbn kanal med publisher confirms: RabbitMQ bekræfter, at beskeden er modtaget
         var channelOptions = new CreateChannelOptions(
             publisherConfirmationsEnabled: true,
             publisherConfirmationTrackingEnabled: true);
 
         await using var channel = await _connection.CreateChannelAsync(channelOptions, cancellationToken);
 
-        // 3. Opret køen (samme indstillinger som servicens egen consumer), så beskeden bliver liggende,
-        //    selv hvis servicen ikke er startet endnu
+        // 3. Sørg for at køen findes (durable), så beskeden bliver liggende, selv hvis modtageren er nede
         await channel.QueueDeclareAsync(
             queue: queue,
             durable: true,
@@ -60,7 +54,8 @@ public class CheckoutRequestProducer : ICheckoutRequestProducer
             arguments: null,
             cancellationToken: cancellationToken);
 
-        // 4. Egenskaber på selve beskeden (ReplyTo og CorrelationId bruger modtageren til at svare)
+        // 4. Beskedens egenskaber: CorrelationId + ReplyTo til svaret, 
+        //Persistent så den overlever en genstart
         var properties = new BasicProperties
         {
             ContentType = "application/json",
@@ -71,8 +66,7 @@ public class CheckoutRequestProducer : ICheckoutRequestProducer
             DeliveryMode = DeliveryModes.Persistent
         };
 
-        // 5. Send via standard-exchange med kønavnet som routing key.
-        //    mandatory: true giver fejl, hvis beskeden ikke kan leveres til en kø.
+        // 5. Send direkte til køen (standard-exchange); mandatory giver fejl, hvis ingen kø modtager den
         await channel.BasicPublishAsync(
             exchange: string.Empty,
             routingKey: queue,

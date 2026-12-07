@@ -1,4 +1,5 @@
-﻿using System.Text.Json;
+﻿using System.Runtime.Intrinsics.X86;
+using System.Text.Json;
 using OrderService.api.Entities.OrderAggregate;
 using OrderService.api.Interfaces;
 using OrderService.api.Messages;
@@ -48,6 +49,7 @@ public class CheckoutProcessManager
     /// </remarks>
     public async Task AdvanceOrderAsync(Guid checkoutId)
     {
+        // Henter checkout fra db udfra checkoutId
         var checkout = await _repository.FirstOrDefaultAsync(new CheckoutProcessByCheckoutIdSpec(checkoutId));
 
         if (checkout is null)
@@ -55,11 +57,13 @@ public class CheckoutProcessManager
             return;
         }
 
+        // Hver tilstand har sin egen handler
         while (true)
         {
             switch (checkout.State)
             {
                 case CheckoutState.AwaitingBasket:
+                    // HandleAwaitingBasketAsync kaldes med checkout
                     if (!await HandleAwaitingBasketAsync(checkout))
                     {
                         return;
@@ -131,6 +135,7 @@ public class CheckoutProcessManager
             return;
         }
 
+        // hvis checkout ikke står i en af de fire ventetilstande
         if (checkout.State is not (CheckoutState.AwaitingBasket
             or CheckoutState.AwaitingCatalog
             or CheckoutState.AwaitingStockReservation
@@ -139,23 +144,32 @@ public class CheckoutProcessManager
             return;
         }
 
+        // find ordren frem
         var order = await _orderRepository.FirstOrDefaultAsync(new OrderByCheckoutIdSpec(checkoutId));
 
+        // hvis state er confirmed returnes (bekræftet ordre må ikke annulleres)
         if (order?.Status == OrderStatus.Confirmed)
             return;
 
-        order?.Reject();
+        // findes der en ordre afvises den
+        if (order != null)
+        {
+            order.Reject();
+        }
 
+        // nextstate sættes til CheckoutReleasingBasket hvis der ikke findes en ordre, ellers Checkout.ReleasingStock
         var nextState = order is null ? CheckoutState.ReleasingBasket : CheckoutState.ReleasingStock;
 
-        // The scoped repositories share a DbContext, so the tracked order and checkout are saved together.
+        // FailAsync kaldes igen med checkout, reason og nextstate
         await FailAsync(checkout, "Checkout timed out", nextState);
+        // AdvanceOrderAsync kaldes igen med checkoutId for at fortsætte processen
         await AdvanceOrderAsync(checkoutId);
     }
 
     public async Task ReconcileStockReleaseAsync(Guid checkoutId, DateTimeOffset now)
     {
         var checkout = await _repository.FirstOrDefaultAsync(new CheckoutProcessByCheckoutIdSpec(checkoutId));
+
         if (checkout is null || checkout.State != CheckoutState.ReleasingStock || checkout.StockRecoveryDueAt > now)
             return;
 
@@ -170,6 +184,7 @@ public class CheckoutProcessManager
         checkout.ExpectReply(correlationId);
         checkout.MarkStockRecoveryRetrying();
         checkout.ScheduleStockRecovery(now.Add(StockRecoveryInterval));
+
         await _repository.UpdateAsync(checkout);
 
         await _producer.SendAsync(CheckoutQueues.Inventory, "GetStockReservationStatus",
@@ -191,13 +206,16 @@ public class CheckoutProcessManager
     /// </remarks>
     public async Task HandleReplyAsync(CheckoutMessageEnvelope envelope)
     {
+        // tjekker om checkout faktisk findes i db
         var checkout = await _repository.FirstOrDefaultAsync(new CheckoutProcessByCheckoutIdSpec(envelope.CheckoutId));
-
+        
+        // findes den ikek returneres
         if (checkout is null)
         {
             return;
         }
-
+        
+        // hvis expectedcorrelationId er forskelligt fra envelope correlationId returneres for at sikre mod gammelt reply eller dobbelt reply  
         if (checkout.ExpectedCorrelationId != envelope.CorrelationId)
         {
             return;
@@ -205,7 +223,10 @@ public class CheckoutProcessManager
 
         switch (envelope.MessageType)
         {
+            // er reply'et 'BasketPrepared' OG står checkouten i AwaitingBasket i db, afvikles case
             case "BasketPrepared" when checkout.State == CheckoutState.AwaitingBasket:
+
+                // deserialiserer payload til BasketPreparedPayload
                 var payloadBasket = envelope.Payload.Deserialize<BasketPreparedPayload>(JsonOptions);
 
                 if (payloadBasket is null)
@@ -213,12 +234,19 @@ public class CheckoutProcessManager
                     return;
                 }
 
+                // laver linjer med CAtalogItemId og Quantity
                 var checkOutLines = payloadBasket.Items.Select(i => new CheckoutLine(i.CatalogItemId, i.Quantity));
+
+                // sætter linjerne på checkouten
                 checkout.SetLines(checkOutLines);
+
+                // flytter til næste tilstand
                 checkout.MoveTo(CheckoutState.AwaitingCatalog);
 
+                // opdaterer checkouten i db
                 await _repository.UpdateAsync(checkout);
 
+                // kalder AdvanceOrderAsync med checkoutId for at fortsætte processen
                 await AdvanceOrderAsync(checkout.CheckoutId);
                 break;
 
@@ -241,6 +269,7 @@ public class CheckoutProcessManager
                         return;
                     }
 
+                    // Content Enricher: tilføjer navn, pris og billede fra Catalog payload
                     line.SetCatalogSnapshot(item.Name, item.Price, item.PictureUri);
                 }
 
@@ -303,6 +332,7 @@ public class CheckoutProcessManager
                 var releaseState = stockReservationRejected.Code is "CheckoutBindingMismatch" or "ReservationItemsMismatch"
                     ? CheckoutState.ReleasingStock
                     : CheckoutState.ReleasingBasket;
+
                 await FailAsync(checkout, $"Stock reservation failed: {stockReservationRejected.Reason}", releaseState);
                 await AdvanceOrderAsync(checkout.CheckoutId);
                 break;
@@ -344,10 +374,12 @@ public class CheckoutProcessManager
 
             case "StockReleaseRejected" when checkout.State == CheckoutState.ReleasingStock:
                 var rejection = envelope.Payload.Deserialize<StockReleaseRejectedPayload>(JsonOptions);
-                if (rejection is not null)
+               
+                if (rejection is not null) {
                     await MarkStockReleaseConflictAsync(checkout);
+                }
                 break;
-
+                
             case "BasketCheckoutReleased" when checkout.State == CheckoutState.ReleasingBasket:
                 var basketReleased = envelope.Payload.Deserialize<BasketCheckoutReleasedPayload>(JsonOptions);
 
@@ -360,7 +392,9 @@ public class CheckoutProcessManager
                 await _repository.UpdateAsync(checkout);
                 break;
 
+            // Fejl-sporet, Kompensation - benyttes når en basket er blevet frigivet, men med fejl
             case "BasketPreparationRejected" when checkout.State == CheckoutState.AwaitingBasket:
+
                 var basketRejected = envelope.Payload.Deserialize<BasketPreparationRejectedPayload>(JsonOptions);
 
                 if (basketRejected is null)
@@ -371,15 +405,18 @@ public class CheckoutProcessManager
                 await FailAsync(checkout, $"Basket rejected the checkout: {basketRejected.Reason}", CheckoutState.Failed);
                 break;
 
+            // Fejl sporet, Kompensation - hvis Catalog returner en CatalogLookupRejected besked, 
             case "CatalogLookupRejected" when checkout.State == CheckoutState.AwaitingCatalog:
+
                 var catalogRejected = envelope.Payload.Deserialize<CatalogLookupRejectedPayload>(JsonOptions);
 
                 if (catalogRejected is null)
                 {
                     return;
                 }
-
+                // 
                 await FailAsync(checkout, $"Catalog rejected the lookup: {catalogRejected.Reason}", CheckoutState.ReleasingBasket);
+
                 await AdvanceOrderAsync(checkout.CheckoutId);
                 break;
 
@@ -495,6 +532,7 @@ public class CheckoutProcessManager
     /// </remarks>
     private async Task<bool> HandleAwaitingStockReservationAsync(CheckoutProcess checkout)
     {
+        // lav ordrelinjer ud fra checkoutens linjer(med navn, pris, billede)
         var items = checkout.Lines
             .Select(l => new OrderItem(
                 new CatalogItemOrdered(l.CatalogItemId, l.ProductName!, l.PictureUri!),
@@ -502,14 +540,16 @@ public class CheckoutProcessManager
                 l.Quantity))
             .ToList();
 
+        // oret ordren
         var order = new Order(checkout.BuyerId, checkout.ShipToAddress, items, checkout.CheckoutId);
 
+        // gem i db
         await _orderRepository.AddAsync(order);
 
         var stockLines = checkout.Lines
             .Select(l => new StockLineDto { CatalogItemId = l.CatalogItemId, Quantity = l.Quantity })
             .ToList();
-
+        // send ReserveStock til InventoryService så den kan reservere vare
         await SendReserveStockAsync(checkout, order.Id, stockLines);
         return false;
     }
@@ -682,6 +722,7 @@ public class CheckoutProcessManager
     /// <remarks>
     /// Returnerer true, så en handler kan bruge den direkte som sin returværdi.
     /// </remarks>
+    // Kompensation - benyttes når et Reply er rejected
     private async Task<bool> FailAsync(CheckoutProcess checkout, string reason, CheckoutState nextState)
     {
         checkout.SetFailure(reason);

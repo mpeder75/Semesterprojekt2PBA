@@ -27,7 +27,7 @@ public class OrderCheckoutReplyConsumer : BackgroundService
     {
         await using var channel = await _connection.CreateChannelAsync(cancellationToken: stoppingToken);
 
-        // Dead-letter: en besked, der nackes uden requeue, flyttes af RabbitMQ til den døde kø i stedet for at forsvinde
+        // 1. Dead-letter exchange: her havner beskeder, der ikke kan behandles
         await channel.ExchangeDeclareAsync(
             exchange: CheckoutQueues.DeadLetterExchange,
             type: ExchangeType.Direct,
@@ -36,6 +36,7 @@ public class OrderCheckoutReplyConsumer : BackgroundService
             arguments: null,
             cancellationToken: stoppingToken);
 
+        // 2. Den døde kø og binding til exchangen
         await channel.QueueDeclareAsync(
             queue: CheckoutQueues.RepliesDead,
             durable: true,
@@ -51,6 +52,7 @@ public class OrderCheckoutReplyConsumer : BackgroundService
             arguments: null,
             cancellationToken: stoppingToken);
 
+        // 3. Reply-køen (durable) peger på dead-letter exchangen, så nackede beskeder flyttes til den døde kø
         var queueArguments = new Dictionary<string, object?>
         {
             ["x-dead-letter-exchange"] = CheckoutQueues.DeadLetterExchange,
@@ -71,17 +73,21 @@ public class OrderCheckoutReplyConsumer : BackgroundService
         {
             try
             {
+                // 4. Læs kuverten fra beskeden
                 var body = Encoding.UTF8.GetString(ea.Body.ToArray());
 
                 var envelope = JsonSerializer.Deserialize<CheckoutMessageEnvelope>(body, JsonOptions)
                               ?? throw new InvalidOperationException("Empty reply message");
 
+                // 5. Nyt scope pr. besked; Process Manageren tjekker CorrelationId og går til næste trin
                 await using var scope = _scopeFactory.CreateAsyncScope();
                 var manager = scope.ServiceProvider.GetRequiredService<CheckoutProcessManager>();
-                    
+
+                // OrderCheckoutReplyConsumer håndterer alle reply beskeder, og sender dem videre til CheckoutProcessManager
                 await manager.HandleReplyAsync(envelope);
                 _logger.LogInformation("Reply received: {MessageType} for checkout {CheckoutId}", envelope.MessageType, envelope.CheckoutId);
 
+                // 6. Ack først efter succes: beskeden fjernes fra køen
                 await channel.BasicAckAsync(ea.DeliveryTag, multiple: false, cancellationToken: stoppingToken);
             }
             catch (Exception ex)
@@ -89,10 +95,12 @@ public class OrderCheckoutReplyConsumer : BackgroundService
                 _logger.LogError(ex, "Failed to process checkout reply {MessageId} with correlation {CorrelationId} and delivery tag {DeliveryTag}",
                     ea.BasicProperties.MessageId, ea.BasicProperties.CorrelationId, ea.DeliveryTag);
 
+                // 7. Fejl: nack uden requeue, så beskeden går til den døde kø
                 await channel.BasicNackAsync(ea.DeliveryTag, multiple: false, requeue: false, cancellationToken: stoppingToken);
             }
         };
 
+        // 8. Begynd at lytte; autoAck: false betyder, at vi selv bekræfter hver besked
         await channel.BasicConsumeAsync(
             queue: QueueName,
             autoAck: false,

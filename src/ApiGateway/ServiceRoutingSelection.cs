@@ -6,17 +6,11 @@ public sealed class ServiceRoutingSelection
 {
     private static readonly ServiceDefinition[] Definitions =
     {
-        new(ServiceRouteMetadata.Catalog, "UseCatalogService",
-            "catalog-service", "monolith-api"),
-
-        new(ServiceRouteMetadata.Basket, "UseBasketService",
-            "basket-service", null),
-
-        new(ServiceRouteMetadata.Order, "UseOrderService",
-            "order-service", null),
-
-        new(ServiceRouteMetadata.Inventory, "UseInventoryService",
-            "inventory-service", null)
+        // serviceflag, cluster når flaget er til, fallback når det er fra
+        new(ServiceRouteMetadata.Catalog, "UseCatalogService", "catalog-service", "monolith-api"),
+        new(ServiceRouteMetadata.Basket, "UseBasketService", "basket-service", null),
+        new(ServiceRouteMetadata.Order, "UseOrderService", "order-service", null),
+        new(ServiceRouteMetadata.Inventory, "UseInventoryService","inventory-service", null)
     };
 
     private readonly IVariantFeatureManager _featureManager;

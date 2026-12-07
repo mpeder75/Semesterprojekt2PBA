@@ -1,4 +1,4 @@
-using System.Text.Json;
+﻿using System.Text.Json;
 using InventoryService.api.Messages;
 using InventoryService.api.Producers;
 using InventoryService.api.Services;
@@ -22,32 +22,72 @@ public sealed class InventoryCheckoutRequestConsumer(
 
         var connection = services.GetRequiredService<IConnection>();
         var producer = services.GetRequiredService<InventoryCheckoutReplyProducer>();
-        await using var channel = await connection.CreateChannelAsync(cancellationToken: stoppingToken);
-        await channel.ExchangeDeclareAsync(CheckoutQueues.DeadLetterExchange, ExchangeType.Direct,
-            durable: true, cancellationToken: stoppingToken);
-        await channel.QueueDeclareAsync(CheckoutQueues.InventoryDead, durable: true, exclusive: false,
-            autoDelete: false, cancellationToken: stoppingToken);
-        await channel.QueueBindAsync(CheckoutQueues.InventoryDead, CheckoutQueues.DeadLetterExchange,
-            CheckoutQueues.Inventory, cancellationToken: stoppingToken);
 
-        // Order also declares this queue. The broker policy adds dead-lettering to both declarations.
-        await channel.QueueDeclareAsync(CheckoutQueues.Inventory, durable: true, exclusive: false,
-            autoDelete: false, cancellationToken: stoppingToken);
+        await using var channel = await connection.CreateChannelAsync(cancellationToken: stoppingToken);
+
+        await channel.ExchangeDeclareAsync(
+            CheckoutQueues.DeadLetterExchange, 
+            ExchangeType.Direct,
+            durable: true, 
+            cancellationToken: stoppingToken);
+
+        await channel.QueueDeclareAsync(
+            CheckoutQueues.InventoryDead, 
+            durable: true, 
+            exclusive: false,
+            autoDelete: false, 
+            cancellationToken: stoppingToken);
+
+        await channel.QueueBindAsync(
+            CheckoutQueues.InventoryDead,
+            CheckoutQueues.DeadLetterExchange,
+            CheckoutQueues.Inventory, 
+            cancellationToken: stoppingToken);
+
+        // durable kø: overlever genstart af broker
+        await channel.QueueDeclareAsync(
+            CheckoutQueues.Inventory,
+            durable: true,
+            exclusive: false,
+            autoDelete: false, 
+            cancellationToken: stoppingToken);
+
+        // prefetch 1: kun én besked ad gangen
         await channel.BasicQosAsync(prefetchSize: 0, prefetchCount: 1, global: false,
             cancellationToken: stoppingToken);
 
         var consumer = new AsyncEventingBasicConsumer(channel);
+
         consumer.ReceivedAsync += async (_, delivery) =>
         {
+            // behandl beskeden
             if (await ProcessAsync(delivery, producer, stoppingToken))
-                await channel.BasicAckAsync(delivery.DeliveryTag, multiple: false, cancellationToken: stoppingToken);
-            else
-                await channel.BasicNackAsync(delivery.DeliveryTag, multiple: false, requeue: false,
+            {
+                // ok: kvittér (manuel ack)
+                await channel.BasicAckAsync(
+                    delivery.DeliveryTag, 
+                    multiple: false, 
                     cancellationToken: stoppingToken);
+            }
+            else
+            {
+                // fejl: afvis uden requeue
+                await channel.BasicNackAsync(
+                    delivery.DeliveryTag,
+                    multiple: false, 
+                    requeue: false,
+                    cancellationToken: stoppingToken);
+            }
+
         };
 
-        await channel.BasicConsumeAsync(CheckoutQueues.Inventory, autoAck: false, consumer: consumer,
+        // manuel ack, ikke automatisk
+        await channel.BasicConsumeAsync(
+            CheckoutQueues.Inventory, 
+            autoAck: false, 
+            consumer: consumer,
             cancellationToken: stoppingToken);
+
         await Task.Delay(Timeout.Infinite, stoppingToken);
     }
 

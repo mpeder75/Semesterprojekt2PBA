@@ -48,14 +48,14 @@ public class StartCheckoutEndpoint : IEndpoint
         {
             return Results.Conflict("The basket already has a checkout in progress.");
         }
-
+        // HandleAsync() 
+        // Opret checkout processen
         var checkoutProcess = new CheckoutProcess(checkoutId, request.BasketId, request.BuyerId, address);
-
+        // Gem i db
         await checkoutRepository.AddAsync(checkoutProcess);
-
-        // Tag første trin i flowet (AwaitingBasket -> AwaitingCatalog)
+        // Første trin: send til Basket
         await manager.AdvanceOrderAsync(checkoutId);
-
+        // Svar med det samme
         return AcceptedResponse(request, checkoutProcess.CheckoutId);
     }
 
@@ -66,7 +66,7 @@ public class StartCheckoutEndpoint : IEndpoint
             CheckoutId = checkoutId,
             StatusUrl = $"/api/orders/checkouts/{checkoutId}"
         };
-
+        // 202 + status-URL
         return Results.Accepted(response.StatusUrl, response);
     }
 
